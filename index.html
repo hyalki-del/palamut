@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <title>2D → 3D Yükleyici</title>
+</head>
+<body>
+  <input id="dwgInput" type="file" accept=".dwg,.dxf,.json" />
+  <button id="btnUpload">Drive'a Yükle</button>
+  <pre id="out">Hazır</pre>
+
+  <script>
+    const GAS_URL = 'https://script.google.com/macros/s/AKfycbwOkZa-pQ_jKPpofzyKQzbpYijg49BwFseT5aAix7IlNsMqHPwOIU2XktB2p_hz_UZ6lw/exec';
+
+    document.getElementById('btnUpload').onclick = async () => {
+      const out = document.getElementById('out');
+      const file = document.getElementById('dwgInput').files?.[0];
+      if (!file) {
+        out.textContent = 'Önce bir dosya seçin.';
+        return;
+      }
+
+      out.textContent = 'Yükleniyor...';
+      try {
+        const base64 = await new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result).split(',')[1]);
+          r.onerror = reject;
+          r.readAsDataURL(file);
+        });
+
+        const res = await fetch(GAS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            fileName: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            base64
+          })
+        });
+
+        const text = await res.text();
+        out.textContent = text;
+      } catch (err) {
+        out.textContent = 'Hata (büyük ihtimal CORS veya URL): ' + err.message;
+      }
+    };
+  </script>
+</body>
+</html>
