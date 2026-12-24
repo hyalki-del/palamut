@@ -7,6 +7,10 @@ on:
         description: "Repo içindeki DXF dosyası (örn. incoming/plan.dxf)"
         required: false
         default: "incoming/plan.dxf"
+  push:
+    paths:
+      - "incoming/*.dxf"
+      - "incoming/*.dwg"
   repository_dispatch:
     types: [dwg-uploaded]
 
@@ -18,16 +22,52 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-- name: Try LibreDWG (dwg2dxf) if DWG is present
+
+      - name: Check input type
+        id: meta
+        run: |
+          EVENT="${{ github.event_name }}"
+          FILE_NAME="${{ github.event.client_payload.fileName }}"
+          INPUT_DXF="${{ inputs.dxf_file }}"
+          echo "event=$EVENT"
+          echo "file_name=$FILE_NAME"
+          echo "input_dxf=$INPUT_DXF"
+
+          if [ "$EVENT" = "repository_dispatch" ]; then
+            case "${FILE_NAME,,}" in
+              *.dxf)
+                echo "mode=repo_dxf" >> "$GITHUB_OUTPUT"
+                ;;
+              *.dwg)
+                echo "mode=try_dwg" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "mode=skip" >> "$GITHUB_OUTPUT"
+                echo "UYARI: Desteklenmeyen dosya tipi (${FILE_NAME})."
+                ;;
+            esac
+          elif [ "$EVENT" = "push" ]; then
+            LATEST_DWG=$(ls -t incoming/*.dwg 2>/dev/null | head -n 1 || true)
+            LATEST_DXF=$(ls -t incoming/*.dxf 2>/dev/null | head -n 1 || true)
+            if [ -n "$LATEST_DWG" ] && [ "$LATEST_DWG" -nt "${LATEST_DXF:-/dev/null}" ]; then
+              echo "mode=try_dwg" >> "$GITHUB_OUTPUT"
+            else
+              echo "mode=repo_dxf" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "mode=repo_dxf" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Try LibreDWG (dwg2dxf) if DWG is present
         id: libredwg
-        if: steps.meta.outputs.mode == 'skip_dwg'
+        if: steps.meta.outputs.mode == 'try_dwg'
         continue-on-error: true
         run: |
           mkdir -p incoming
           DWG_FILE=$(ls -t incoming/*.dwg 2>/dev/null | head -n 1 || true)
           if [ -z "$DWG_FILE" ]; then
             echo "converted=false" >> "$GITHUB_OUTPUT"
-            echo "Repo içinde işlenecek .dwg bulunamadı."
+            echo "UYARI: Repo içinde işlenecek .dwg bulunamadı (Drive'dan indirme adımı henüz bağlı değil)."
             exit 0
           fi
 
@@ -47,39 +87,98 @@ jobs:
             echo "converted=false" >> "$GITHUB_OUTPUT"
             echo "UYARI: dwg2dxf bulunamadı."
           fi
+
       - name: Setup Python
+        if: steps.meta.outputs.mode == 'repo_dxf' || (steps.meta.outputs.mode == 'try_dwg' && steps.libredwg.outputs.converted == 'true')
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install ezdxf
+        if: steps.meta.outputs.mode == 'repo_dxf' || (steps.meta.outputs.mode == 'try_dwg' && steps.libredwg.outputs.converted == 'true')
         run: pip install ezdxf
 
-      - name: Convert DXF to outputs/plan-3d.json if present
+      - name: Convert DXF to outputs/plan-3d.json
+        id: convert
+        if: steps.meta.outputs.mode == 'repo_dxf' || (steps.meta.outputs.mode == 'try_dwg' && steps.libredwg.outputs.converted == 'true')
         run: |
           mkdir -p outputs
-          DXF_PATH="${{ inputs.dxf_file }}"
-          if [ -f "$DXF_PATH" ]; then
-            python3 - <<'PY'
-          import ezdxf, json, sys
-          doc = ezdxf.readfile(sys.argv[1])
-          msp = doc.modelspace()
-          loops = []
-          for e in msp.query('LINE'):
-              loops.append([
-                  {"x": round(e.dxf.start.x * 0.001, 4), "y": round(-e.dxf.start.y * 0.001, 4)},
-                  {"x": round(e.dxf.end.x * 0.001, 4), "y": round(-e.dxf.end.y * 0.001, 4)}
-              ])
-          payload = {"height": 3.0, "thickness": 0.25, "loops": loops}
-          with open("outputs/plan-3d.json", "w", encoding="utf-8") as f:
-              json.dump(payload, f, indent=2)
-          PY
-          "$DXF_PATH"
+          TARGET=""
+
+          if [ "${{ steps.meta.outputs.mode }}" = "try_dwg" ] && [ -n "${{ steps.libredwg.outputs.dxf_path }}" ] && [ -f "${{ steps.libredwg.outputs.dxf_path }}" ]; then
+            TARGET="${{ steps.libredwg.outputs.dxf_path }}"
+          elif [ -n "${{ inputs.dxf_file }}" ] && [ -f "${{ inputs.dxf_file }}" ]; then
+            TARGET="${{ inputs.dxf_file }}"
           else
-            echo "DXF bulunamadı, mevcut outputs/plan-3d.json korunuyor."
+            TARGET=$(ls -t incoming/*.dxf 2>/dev/null | head -n 1 || true)
+          fi
+
+          if [ -z "$TARGET" ]; then
+            echo "has_loops=false" >> "$GITHUB_OUTPUT"
+            echo "UYARI: İşlenecek .dxf dosyası bulunamadı; mevcut outputs/plan-3d.json korunuyor."
+            exit 0
+          fi
+
+          echo "İşlenen dosya: $TARGET"
+          python3 - <<'PY' "$TARGET"
+          import ezdxf, json, math, sys
+
+          path = sys.argv[1]
+          doc = ezdxf.readfile(path)
+          msp = doc.modelspace()
+
+          insunits = doc.header.get("$INSUNITS", 0)
+          scale_map = {1: 0.0254, 2: 0.3048, 4: 0.001, 5: 0.01, 6: 1.0}
+          scale = scale_map.get(insunits, 0.001)
+
+          loops = []
+
+          for e in msp.query("LINE"):
+              s, t = e.dxf.start, e.dxf.end
+              if math.hypot(t.x - s.x, t.y - s.y) * scale < 0.05:
+                  continue
+              loops.append([
+                  {"x": round(s.x * scale, 4), "y": round(-s.y * scale, 4)},
+                  {"x": round(t.x * scale, 4), "y": round(-t.y * scale, 4)},
+              ])
+
+          for e in msp.query("LWPOLYLINE"):
+              pts = list(e.get_points("xy"))
+              if len(pts) < 2:
+                  continue
+              loop = [{"x": round(x * scale, 4), "y": round(-y * scale, 4)} for x, y in pts]
+              if e.closed and loop[0] != loop[-1]:
+                  loop.append(dict(loop[0]))
+              loops.append(loop)
+
+          print(f"Üretilen zincir/çizgi sayısı: {len(loops)}")
+
+          if not loops:
+              with open("outputs/.empty_dxf", "w", encoding="utf-8") as ef:
+                  ef.write("0")
+              sys.exit(0)
+
+          payload = {
+              "height": 3.0,
+              "thickness": 0.25,
+              "source": path,
+              "loops": loops,
+          }
+
+          with open("outputs/plan-3d.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2, ensure_ascii=False)
+          PY
+
+          if [ -f "outputs/.empty_dxf" ]; then
+            rm -f outputs/.empty_dxf
+            echo "has_loops=false" >> "$GITHUB_OUTPUT"
+            echo "UYARI: DXF içinde çizgi/poligon bulunamadı; mevcut outputs/plan-3d.json korunuyor."
+          else
+            echo "has_loops=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Commit and push outputs/plan-3d.json
+        if: steps.convert.outputs.has_loops == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -87,4 +186,6 @@ jobs:
           if ! git diff --staged --quiet; then
             git commit -m "chore: update outputs/plan-3d.json"
             git push
+          else
+            echo "Değişiklik yok."
           fi
