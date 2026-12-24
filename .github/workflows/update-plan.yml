@@ -54,15 +54,18 @@ jobs:
           SAFE_NAME=$(basename "$FILE_NAME")
           OUT_PATH="incoming/${SAFE_NAME:-uploaded_file}"
 
-          curl -fsSL -L "https://drive.google.com/uc?export=download&id=${FILE_ID}" -o "$OUT_PATH"
+          HTTP_CODE=$(curl -sS -L -w "%{http_code}" "https://drive.google.com/uc?export=download&id=${FILE_ID}" -o "$OUT_PATH" || echo "000")
+          SIZE=$(stat -c%s "$OUT_PATH" 2>/dev/null || echo 0)
+          echo "HTTP_CODE=$HTTP_CODE SIZE=$SIZE"
 
-          if [ -s "$OUT_PATH" ] && ! head -c 200 "$OUT_PATH" | grep -qi "<!doctype html\|<html"; then
+          if [ "$HTTP_CODE" -eq 200 ] && [ "$SIZE" -gt 1024 ] && ! head -c 200 "$OUT_PATH" | grep -qi "<!doctype html\|<html"; then
             echo "downloaded=true" >> "$GITHUB_OUTPUT"
             echo "path=$OUT_PATH" >> "$GITHUB_OUTPUT"
             echo "İndirildi: $OUT_PATH"
           else
+            rm -f "$OUT_PATH"
             echo "downloaded=false" >> "$GITHUB_OUTPUT"
-            echo "UYARI: Drive dosyası indirilemedi (HTML/erişim engeli veya büyük dosya onayı)."
+            echo "UYARI: Drive dosyası boş veya indirilemedi (HTTP $HTTP_CODE, $SIZE byte)."
           fi
 
       - name: Try LibreDWG (dwg2dxf)
@@ -71,21 +74,39 @@ jobs:
         continue-on-error: true
         run: |
           DWG_FILE="${{ steps.drive.outputs.path }}"
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libredwg-tools || true
+          OUT_DXF="incoming/libredwg_out.dxf"
 
-          if command -v dwg2dxf >/dev/null 2>&1; then
-            OUT_DXF="incoming/libredwg_out.dxf"
-            if dwg2dxf -y -o "$OUT_DXF" "$DWG_FILE"; then
-              echo "converted=true" >> "$GITHUB_OUTPUT"
-              echo "dxf_path=$OUT_DXF" >> "$GITHUB_OUTPUT"
-            else
-              echo "converted=false" >> "$GITHUB_OUTPUT"
-              echo "UYARI: dwg2dxf bu DWG sürümünü çeviremedi."
+          sudo add-apt-repository -y universe >/dev/null 2>&1 || true
+          sudo apt-get update -qq
+
+          apt-cache search libredwg || true
+          PKG=$(apt-cache madison libredwg-tools 2>/dev/null | head -n1 | awk '{print $1}' || true)
+          if [ -n "$PKG" ]; then
+            sudo apt-get install -y -qq "$PKG" || true
+          fi
+
+          if ! command -v dwg2dxf >/dev/null 2>&1; then
+            echo "APT'de dwg2dxf bulunamadı; kaynaktan derleme deneniyor..."
+            sudo apt-get install -y -qq build-essential autoconf automake libtool texinfo git >/dev/null 2>&1 || true
+            git clone --depth 1 https://github.com/LibreDWG/libredwg.git /tmp/libredwg || true
+            if [ -d /tmp/libredwg/configure ] || [ -f /tmp/libredwg/autogen.sh ]; then
+              (
+                cd /tmp/libredwg
+                [ -f autogen.sh ] && ./autogen.sh
+                ./configure --disable-bindings --quiet
+                make -j"$(nproc)" --quiet
+                sudo make install --quiet
+                sudo ldconfig
+              ) || true
             fi
+          fi
+
+          if command -v dwg2dxf >/dev/null 2>&1 && dwg2dxf -y -o "$OUT_DXF" "$DWG_FILE"; then
+            echo "converted=true" >> "$GITHUB_OUTPUT"
+            echo "dxf_path=$OUT_DXF" >> "$GITHUB_OUTPUT"
           else
             echo "converted=false" >> "$GITHUB_OUTPUT"
-            echo "UYARI: dwg2dxf bulunamadı."
+            echo "UYARI: dwg2dxf kurulamadı veya bu DWG sürümünü çeviremedi."
           fi
 
       - name: Setup Python
