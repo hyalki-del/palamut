@@ -27,50 +27,50 @@ jobs:
         id: meta
         run: |
           EVENT="${{ github.event_name }}"
+          FILE_ID="${{ github.event.client_payload.fileId }}"
           FILE_NAME="${{ github.event.client_payload.fileName }}"
-          INPUT_DXF="${{ inputs.dxf_file }}"
           echo "event=$EVENT"
+          echo "file_id=$FILE_ID"
           echo "file_name=$FILE_NAME"
-          echo "input_dxf=$INPUT_DXF"
 
           if [ "$EVENT" = "repository_dispatch" ]; then
             case "${FILE_NAME,,}" in
-              *.dxf)
-                echo "mode=repo_dxf" >> "$GITHUB_OUTPUT"
-                ;;
-              *.dwg)
-                echo "mode=try_dwg" >> "$GITHUB_OUTPUT"
-                ;;
-              *)
-                echo "mode=skip" >> "$GITHUB_OUTPUT"
-                echo "UYARI: Desteklenmeyen dosya tipi (${FILE_NAME})."
-                ;;
+              *.dxf) echo "mode=download_dxf" >> "$GITHUB_OUTPUT" ;;
+              *.dwg) echo "mode=download_dwg" >> "$GITHUB_OUTPUT" ;;
+              *) echo "mode=skip" >> "$GITHUB_OUTPUT" ;;
             esac
-          elif [ "$EVENT" = "push" ]; then
-            LATEST_DWG=$(ls -t incoming/*.dwg 2>/dev/null | head -n 1 || true)
-            LATEST_DXF=$(ls -t incoming/*.dxf 2>/dev/null | head -n 1 || true)
-            if [ -n "$LATEST_DWG" ] && [ "$LATEST_DWG" -nt "${LATEST_DXF:-/dev/null}" ]; then
-              echo "mode=try_dwg" >> "$GITHUB_OUTPUT"
-            else
-              echo "mode=repo_dxf" >> "$GITHUB_OUTPUT"
-            fi
           else
             echo "mode=repo_dxf" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Try LibreDWG (dwg2dxf) if DWG is present
-        id: libredwg
-        if: steps.meta.outputs.mode == 'try_dwg'
+      - name: Download file from Google Drive
+        id: drive
+        if: steps.meta.outputs.mode == 'download_dwg' || steps.meta.outputs.mode == 'download_dxf'
         continue-on-error: true
         run: |
           mkdir -p incoming
-          DWG_FILE=$(ls -t incoming/*.dwg 2>/dev/null | head -n 1 || true)
-          if [ -z "$DWG_FILE" ]; then
-            echo "converted=false" >> "$GITHUB_OUTPUT"
-            echo "UYARI: Repo içinde işlenecek .dwg bulunamadı (Drive'dan indirme adımı henüz bağlı değil)."
-            exit 0
+          FILE_ID="${{ github.event.client_payload.fileId }}"
+          FILE_NAME="${{ github.event.client_payload.fileName }}"
+          SAFE_NAME=$(basename "$FILE_NAME")
+          OUT_PATH="incoming/${SAFE_NAME:-uploaded_file}"
+
+          curl -fsSL -L "https://drive.google.com/uc?export=download&id=${FILE_ID}" -o "$OUT_PATH"
+
+          if [ -s "$OUT_PATH" ] && ! head -c 200 "$OUT_PATH" | grep -qi "<!doctype html\|<html"; then
+            echo "downloaded=true" >> "$GITHUB_OUTPUT"
+            echo "path=$OUT_PATH" >> "$GITHUB_OUTPUT"
+            echo "İndirildi: $OUT_PATH"
+          else
+            echo "downloaded=false" >> "$GITHUB_OUTPUT"
+            echo "UYARI: Drive dosyası indirilemedi (HTML/erişim engeli veya büyük dosya onayı)."
           fi
 
+      - name: Try LibreDWG (dwg2dxf)
+        id: libredwg
+        if: steps.meta.outputs.mode == 'download_dwg' && steps.drive.outputs.downloaded == 'true'
+        continue-on-error: true
+        run: |
+          DWG_FILE="${{ steps.drive.outputs.path }}"
           sudo apt-get update -qq
           sudo apt-get install -y -qq libredwg-tools || true
 
@@ -89,50 +89,57 @@ jobs:
           fi
 
       - name: Setup Python
-        if: steps.meta.outputs.mode == 'repo_dxf' || (steps.meta.outputs.mode == 'try_dwg' && steps.libredwg.outputs.converted == 'true')
+        if: >
+          steps.meta.outputs.mode == 'repo_dxf' ||
+          (steps.meta.outputs.mode == 'download_dxf' && steps.drive.outputs.downloaded == 'true') ||
+          (steps.meta.outputs.mode == 'download_dwg' && steps.libredwg.outputs.converted == 'true')
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install ezdxf
-        if: steps.meta.outputs.mode == 'repo_dxf' || (steps.meta.outputs.mode == 'try_dwg' && steps.libredwg.outputs.converted == 'true')
+        if: >
+          steps.meta.outputs.mode == 'repo_dxf' ||
+          (steps.meta.outputs.mode == 'download_dxf' && steps.drive.outputs.downloaded == 'true') ||
+          (steps.meta.outputs.mode == 'download_dwg' && steps.libredwg.outputs.converted == 'true')
         run: pip install ezdxf
 
       - name: Convert DXF to outputs/plan-3d.json
         id: convert
-        if: steps.meta.outputs.mode == 'repo_dxf' || (steps.meta.outputs.mode == 'try_dwg' && steps.libredwg.outputs.converted == 'true')
+        if: >
+          steps.meta.outputs.mode == 'repo_dxf' ||
+          (steps.meta.outputs.mode == 'download_dxf' && steps.drive.outputs.downloaded == 'true') ||
+          (steps.meta.outputs.mode == 'download_dwg' && steps.libredwg.outputs.converted == 'true')
         run: |
           mkdir -p outputs
           TARGET=""
 
-          if [ "${{ steps.meta.outputs.mode }}" = "try_dwg" ] && [ -n "${{ steps.libredwg.outputs.dxf_path }}" ] && [ -f "${{ steps.libredwg.outputs.dxf_path }}" ]; then
+          if [ "${{ steps.meta.outputs.mode }}" = "download_dwg" ] && [ -n "${{ steps.libredwg.outputs.dxf_path }}" ]; then
             TARGET="${{ steps.libredwg.outputs.dxf_path }}"
+          elif [ "${{ steps.meta.outputs.mode }}" = "download_dxf" ] && [ -n "${{ steps.drive.outputs.path }}" ]; then
+            TARGET="${{ steps.drive.outputs.path }}"
           elif [ -n "${{ inputs.dxf_file }}" ] && [ -f "${{ inputs.dxf_file }}" ]; then
             TARGET="${{ inputs.dxf_file }}"
           else
             TARGET=$(ls -t incoming/*.dxf 2>/dev/null | head -n 1 || true)
           fi
 
-          if [ -z "$TARGET" ]; then
+          if [ -z "$TARGET" ] || [ ! -f "$TARGET" ]; then
             echo "has_loops=false" >> "$GITHUB_OUTPUT"
-            echo "UYARI: İşlenecek .dxf dosyası bulunamadı; mevcut outputs/plan-3d.json korunuyor."
             exit 0
           fi
 
-          echo "İşlenen dosya: $TARGET"
           python3 - <<'PY' "$TARGET"
           import ezdxf, json, math, sys
 
           path = sys.argv[1]
           doc = ezdxf.readfile(path)
           msp = doc.modelspace()
-
           insunits = doc.header.get("$INSUNITS", 0)
           scale_map = {1: 0.0254, 2: 0.3048, 4: 0.001, 5: 0.01, 6: 1.0}
           scale = scale_map.get(insunits, 0.001)
 
           loops = []
-
           for e in msp.query("LINE"):
               s, t = e.dxf.start, e.dxf.end
               if math.hypot(t.x - s.x, t.y - s.y) * scale < 0.05:
@@ -151,28 +158,19 @@ jobs:
                   loop.append(dict(loop[0]))
               loops.append(loop)
 
-          print(f"Üretilen zincir/çizgi sayısı: {len(loops)}")
-
           if not loops:
-              with open("outputs/.empty_dxf", "w", encoding="utf-8") as ef:
-                  ef.write("0")
+              with open("outputs/.empty_dxf", "w") as f:
+                  f.write("0")
               sys.exit(0)
 
-          payload = {
-              "height": 3.0,
-              "thickness": 0.25,
-              "source": path,
-              "loops": loops,
-          }
-
           with open("outputs/plan-3d.json", "w", encoding="utf-8") as f:
-              json.dump(payload, f, indent=2, ensure_ascii=False)
+              json.dump({"height": 3.0, "thickness": 0.25, "source": path, "loops": loops}, f, indent=2, ensure_ascii=False)
+          print(f"loops={len(loops)}")
           PY
 
           if [ -f "outputs/.empty_dxf" ]; then
             rm -f outputs/.empty_dxf
             echo "has_loops=false" >> "$GITHUB_OUTPUT"
-            echo "UYARI: DXF içinde çizgi/poligon bulunamadı; mevcut outputs/plan-3d.json korunuyor."
           else
             echo "has_loops=true" >> "$GITHUB_OUTPUT"
           fi
@@ -184,8 +182,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add outputs/plan-3d.json
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update outputs/plan-3d.json"
+            git commit -m "chore: auto-update outputs/plan-3d.json"
             git push
-          else
-            echo "Değişiklik yok."
           fi
