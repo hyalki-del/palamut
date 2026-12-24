@@ -1,0 +1,62 @@
+name: Update 3D Plan JSON
+
+on:
+  workflow_dispatch:
+    inputs:
+      dxf_file:
+        description: "Repo içindeki DXF dosyası (örn. incoming/plan.dxf)"
+        required: false
+        default: "incoming/plan.dxf"
+  repository_dispatch:
+    types: [dwg-uploaded]
+
+permissions:
+  contents: write
+
+jobs:
+  build-json:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ezdxf
+        run: pip install ezdxf
+
+      - name: Convert DXF to outputs/plan-3d.json if present
+        run: |
+          mkdir -p outputs
+          DXF_PATH="${{ inputs.dxf_file }}"
+          if [ -f "$DXF_PATH" ]; then
+            python3 - <<'PY'
+          import ezdxf, json, sys
+          doc = ezdxf.readfile(sys.argv[1])
+          msp = doc.modelspace()
+          loops = []
+          for e in msp.query('LINE'):
+              loops.append([
+                  {"x": round(e.dxf.start.x * 0.001, 4), "y": round(-e.dxf.start.y * 0.001, 4)},
+                  {"x": round(e.dxf.end.x * 0.001, 4), "y": round(-e.dxf.end.y * 0.001, 4)}
+              ])
+          payload = {"height": 3.0, "thickness": 0.25, "loops": loops}
+          with open("outputs/plan-3d.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2)
+          PY
+          "$DXF_PATH"
+          else
+            echo "DXF bulunamadı, mevcut outputs/plan-3d.json korunuyor."
+          fi
+
+      - name: Commit and push outputs/plan-3d.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add outputs/plan-3d.json
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update outputs/plan-3d.json"
+            git push
+          fi
