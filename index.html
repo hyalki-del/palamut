@@ -2,25 +2,324 @@
 <html lang="tr">
 <head>
   <meta charset="UTF-8" />
-  <title>2D → 3D Yükleyici</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>2D → 3D Yükleyici ve Sahne</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding: 10px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    button, input[type="number"], select {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    input[type="number"] { width: 66px; cursor: text; }
+    label { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
+    #dwgInput { display: none; }
+    #out {
+      margin-left: auto;
+      font-size: 12px;
+      color: var(--accent);
+      max-width: 360px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      min-height: 0;
+    }
+    .pane {
+      position: relative;
+      border-right: 1px solid var(--border);
+      min-width: 0;
+      min-height: 0;
+    }
+    .pane:last-child { border-right: none; }
+    .badge {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      z-index: 5;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+  </style>
 </head>
 <body>
-  <input id="dwgInput" type="file" accept=".dwg,.dxf,.json" />
-  <button id="btnUpload">Drive'a Yükle</button>
-  <pre id="out">Hazır</pre>
+  <header>
+    <button id="btnUpload">Drive'a Yükle &amp; 3D Çek</button>
+    <button id="btnFetchRepo">Repo JSON Çek</button>
+    <button id="btnSample">Örnek Plan</button>
+    <input id="dwgInput" type="file" accept=".dwg,.dxf,.json" />
+    <label>Yükseklik (m): <input id="wallHeight" type="number" step="0.2" min="0.5" max="12" value="3.0" /></label>
+    <label>Kalınlık (m): <input id="wallThick" type="number" step="0.05" min="0.05" max="1.5" value="0.25" /></label>
+    <label>Zemin:
+      <select id="floorMode">
+        <option value="on">Açık</option>
+        <option value="off">Kapalı</option>
+      </select>
+    </label>
+    <span id="out">Hazır</span>
+  </header>
 
-  <script>
+  <main>
+    <div class="pane">
+      <div class="badge">2D Plan (outputs/plan-3d.json)</div>
+      <canvas id="canvas2d"></canvas>
+    </div>
+    <div class="pane">
+      <div class="badge">3D Görünüm (Sürükle: döndür • Teker: zoom)</div>
+      <div id="scene3d" style="width:100%;height:100%;"></div>
+    </div>
+  </main>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.169.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.169.0/examples/jsm/"
+      }
+    }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
     const GAS_URL = 'https://script.google.com/macros/s/AKfycbwOkZa-pQ_jKPpofzyKQzbpYijg49BwFseT5aAix7IlNsMqHPwOIU2XktB2p_hz_UZ6lw/exec';
+    const REPO_OWNER = 'hyalki-del';
+    const REPO_NAME = 'palamut';
+    const REPO_BRANCH = 'main';
+    const PLAN_PATH = 'outputs/plan-3d.json';
 
-    document.getElementById('btnUpload').onclick = async () => {
-      const out = document.getElementById('out');
-      const file = document.getElementById('dwgInput').files?.[0];
-      if (!file) {
-        out.textContent = 'Önce bir dosya seçin.';
-        return;
+    const GRID_PX = 24;
+    const SCALE_M_PER_PX = 0.5 / GRID_PX;
+
+    const out = document.getElementById('out');
+    const fileInput = document.getElementById('dwgInput');
+    const hInput = document.getElementById('wallHeight');
+    const tInput = document.getElementById('wallThick');
+    const floorMode = document.getElementById('floorMode');
+    const c2d = document.getElementById('canvas2d');
+    const ctx = c2d.getContext('2d');
+
+    let loops = [[]];
+    let lastSignature = '';
+
+    const container3d = document.getElementById('scene3d');
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    container3d.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b1220);
+
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+    camera.position.set(12, 11, 14);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.65));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.3);
+    dirLight.position.set(12, 20, 10);
+    dirLight.castShadow = true;
+    scene.add(dirLight);
+
+    scene.add(new THREE.GridHelper(60, 60, 0x334155, 0x1e293b));
+    const modelGroup = new THREE.Group();
+    scene.add(modelGroup);
+
+    function setOut(msg) {
+      out.textContent = msg;
+      out.title = msg;
+    }
+
+    function resize() {
+      const r2 = c2d.parentElement.getBoundingClientRect();
+      c2d.width = r2.width;
+      c2d.height = r2.height;
+
+      const r3 = container3d.getBoundingClientRect();
+      camera.aspect = Math.max(1, r3.width) / Math.max(1, r3.height);
+      camera.updateProjectionMatrix();
+      renderer.setSize(r3.width, r3.height);
+      draw2D();
+    }
+    window.addEventListener('resize', resize);
+
+    function worldToScreen(pt) {
+      const cx = c2d.width / 2;
+      const cy = c2d.height / 2;
+      return { x: cx + pt.x / SCALE_M_PER_PX, y: cy + pt.y / SCALE_M_PER_PX };
+    }
+
+    function draw2D() {
+      ctx.clearRect(0, 0, c2d.width, c2d.height);
+      const cx = c2d.width / 2;
+      const cy = c2d.height / 2;
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1;
+      for (let x = cx % GRID_PX; x < c2d.width; x += GRID_PX) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, c2d.height); ctx.stroke();
+      }
+      for (let y = cy % GRID_PX; y < c2d.height; y += GRID_PX) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(c2d.width, y); ctx.stroke();
       }
 
-      out.textContent = 'Yükleniyor...';
+      loops.forEach((pts) => {
+        if (!Array.isArray(pts) || pts.length < 2) return;
+        const sPts = pts.map(worldToScreen);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(sPts[0].x, sPts[0].y);
+        for (let i = 1; i < sPts.length; i++) ctx.lineTo(sPts[i].x, sPts[i].y);
+        ctx.stroke();
+      });
+    }
+
+    function rebuild3D() {
+      while (modelGroup.children.length) {
+        const obj = modelGroup.children[0];
+        obj.geometry?.dispose();
+        modelGroup.remove(obj);
+      }
+
+      const h = Math.max(0.2, parseFloat(hInput.value) || 3.0);
+      const t = Math.max(0.05, parseFloat(tInput.value) || 0.25);
+      const wallMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.7 });
+      const floorMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85, side: THREE.DoubleSide });
+
+      let wallCount = 0;
+      loops.forEach((pts) => {
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i], b = pts[i + 1];
+          const dx = b.x - a.x;
+          const dz = b.y - a.y;
+          const len = Math.hypot(dx, dz);
+          if (len < 0.02) continue;
+
+          const mesh = new THREE.Mesh(new THREE.BoxGeometry(len, h, t), wallMat);
+          mesh.position.set((a.x + b.x) / 2, h / 2, (a.y + b.y) / 2);
+          mesh.rotation.y = -Math.atan2(dz, dx);
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          modelGroup.add(mesh);
+          wallCount++;
+        }
+
+        if (floorMode.value === 'on' && pts.length >= 3) {
+          const first = pts[0], last = pts[pts.length - 1];
+          if (Math.hypot(first.x - last.x, first.y - last.y) < 0.05) {
+            const shape = new THREE.Shape();
+            shape.moveTo(pts[0].x, -pts[0].y);
+            for (let i = 1; i < pts.length; i++) shape.lineTo(pts[i].x, -pts[i].y);
+            const floorGeo = new THREE.ShapeGeometry(shape);
+            floorGeo.rotateX(-Math.PI / 2);
+            const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+            floorMesh.position.y = 0.02;
+            modelGroup.add(floorMesh);
+          }
+        }
+      });
+
+      setOut(`3D hazır: ${wallCount} duvar`);
+    }
+
+    function fitCamera() {
+      const box = new THREE.Box3().setFromObject(modelGroup);
+      if (box.isEmpty()) return;
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 4);
+      controls.target.copy(center);
+      camera.position.set(center.x + maxDim * 1.1, center.y + maxDim * 0.9, center.z + maxDim * 1.1);
+      controls.update();
+    }
+
+    function applyPlanData(data) {
+      if (!data || !Array.isArray(data.loops)) {
+        throw new Error('outputs/plan-3d.json içinde loops dizisi yok (dosya boş olabilir)');
+      }
+      loops = data.loops.filter(l => Array.isArray(l) && l.length >= 2);
+      if (typeof data.height === 'number') hInput.value = data.height;
+      if (typeof data.thickness === 'number') tInput.value = data.thickness;
+      draw2D();
+      rebuild3D();
+      fitCamera();
+    }
+
+    async function fetchRepoJson() {
+      const url = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_BRANCH}/${PLAN_PATH}?t=${Date.now()}`;
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`Repo JSON okunamadı (${res.status})`);
+      const text = await res.text();
+      const data = JSON.parse(text);
+      return { text, data };
+    }
+
+    async function pollRepo(prevSig, attempts = 18, intervalMs = 5000) {
+      for (let i = 1; i <= attempts; i++) {
+        setOut(`GitHub dönüşümü bekleniyor (${i}/${attempts})...`);
+        try {
+          const { text, data } = await fetchRepoJson();
+          const sig = `${text.length}:${text.slice(0, 80)}:${text.slice(-80)}`;
+          if (sig !== prevSig) {
+            lastSignature = sig;
+            applyPlanData(data);
+            return;
+          }
+        } catch (_) {}
+        await new Promise(r => setTimeout(r, intervalMs));
+      }
+      setOut('Zaman aşımı: outputs/plan-3d.json güncellenmedi');
+    }
+
+    document.getElementById('btnUpload').onclick = () => fileInput.click();
+
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      setOut('Yükleniyor...');
       try {
         const base64 = await new Promise((resolve, reject) => {
           const r = new FileReader();
@@ -40,11 +339,48 @@
         });
 
         const text = await res.text();
-        out.textContent = text;
+        setOut(text);
+        await pollRepo(lastSignature);
       } catch (err) {
-        out.textContent = 'Hata (büyük ihtimal CORS veya URL): ' + err.message;
+        setOut('Hata: ' + err.message);
+      } finally {
+        fileInput.value = '';
+      }
+    });
+
+    document.getElementById('btnFetchRepo').onclick = async () => {
+      try {
+        setOut('Repo JSON çekiliyor...');
+        const { text, data } = await fetchRepoJson();
+        lastSignature = `${text.length}:${text.slice(0, 80)}:${text.slice(-80)}`;
+        applyPlanData(data);
+      } catch (err) {
+        setOut('Hata: ' + err.message);
       }
     };
+
+    document.getElementById('btnSample').onclick = () => {
+      applyPlanData({
+        height: 3.0,
+        thickness: 0.25,
+        loops: [[
+          { x: -4, y: -3 }, { x: 4, y: -3 }, { x: 4, y: 1 },
+          { x: 0, y: 1 }, { x: 0, y: 3.5 }, { x: -4, y: 3.5 }, { x: -4, y: -3 }
+        ]]
+      });
+    };
+
+    [hInput, tInput, floorMode].forEach(el => el.addEventListener('change', rebuild3D));
+
+    resize();
+    document.getElementById('btnSample').click();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
   </script>
 </body>
 </html>
