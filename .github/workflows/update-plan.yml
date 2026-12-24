@@ -18,7 +18,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+- name: Try LibreDWG (dwg2dxf) if DWG is present
+        id: libredwg
+        if: steps.meta.outputs.mode == 'skip_dwg'
+        continue-on-error: true
+        run: |
+          mkdir -p incoming
+          DWG_FILE=$(ls -t incoming/*.dwg 2>/dev/null | head -n 1 || true)
+          if [ -z "$DWG_FILE" ]; then
+            echo "converted=false" >> "$GITHUB_OUTPUT"
+            echo "Repo içinde işlenecek .dwg bulunamadı."
+            exit 0
+          fi
 
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libredwg-tools || true
+
+          if command -v dwg2dxf >/dev/null 2>&1; then
+            OUT_DXF="incoming/libredwg_out.dxf"
+            if dwg2dxf -y -o "$OUT_DXF" "$DWG_FILE"; then
+              echo "converted=true" >> "$GITHUB_OUTPUT"
+              echo "dxf_path=$OUT_DXF" >> "$GITHUB_OUTPUT"
+            else
+              echo "converted=false" >> "$GITHUB_OUTPUT"
+              echo "UYARI: dwg2dxf bu DWG sürümünü çeviremedi."
+            fi
+          else
+            echo "converted=false" >> "$GITHUB_OUTPUT"
+            echo "UYARI: dwg2dxf bulunamadı."
+          fi
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
