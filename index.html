@@ -49,7 +49,7 @@
       margin-left: auto;
       font-size: 12px;
       color: var(--accent);
-      max-width: 360px;
+      max-width: 420px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -123,7 +123,7 @@
     import * as THREE from 'three';
     import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-    const GAS_URL = 'https://script.google.com/macros/s/AKfycbzY9_6IJtFk4oz0-fc_-MyvyX4WOrI_l_LvKVhRGObi4Of5jKI88SpkAkjtFWfhGHkN9g/exec';
+    const GAS_URL = 'https://script.google.com/macros/s/AKfycbyvH6c3XZhFKu4NP8_fEPupXEBWXi1Jp1DaXf9t50jUjWq323lKPsVo8B67kCsjtGa1Bw/exec';
     const REPO_OWNER = 'hyalki-del';
     const REPO_NAME = 'palamut';
     const REPO_BRANCH = 'main';
@@ -171,6 +171,10 @@
     function setOut(msg) {
       out.textContent = msg;
       out.title = msg;
+    }
+
+    function makeSignature(text) {
+      return `${text.length}:${text.slice(0, 80)}:${text.slice(-80)}`;
     }
 
     function resize() {
@@ -297,12 +301,12 @@
       return { text, data };
     }
 
-    async function pollRepo(prevSig, attempts = 18, intervalMs = 5000) {
+    async function pollRepo(prevSig, attempts = 24, intervalMs = 5000) {
       for (let i = 1; i <= attempts; i++) {
         setOut(`GitHub dönüşümü bekleniyor (${i}/${attempts})...`);
         try {
           const { text, data } = await fetchRepoJson();
-          const sig = `${text.length}:${text.slice(0, 80)}:${text.slice(-80)}`;
+          const sig = makeSignature(text);
           if (sig !== prevSig) {
             lastSignature = sig;
             applyPlanData(data);
@@ -321,9 +325,16 @@
       if (!file) return;
       setOut('Yükleniyor...');
       try {
-        const base64 = await new Promise((resolve, reject) => {
+        let prevSig = lastSignature;
+        try {
+          const current = await fetchRepoJson();
+          prevSig = makeSignature(current.text);
+          lastSignature = prevSig;
+        } catch (_) {}
+
+        const base64Data = await new Promise((resolve, reject) => {
           const r = new FileReader();
-          r.onload = () => resolve(String(r.result).split(',')[1]);
+          r.onload = () => resolve(String(r.result).split(',')[1] || '');
           r.onerror = reject;
           r.readAsDataURL(file);
         });
@@ -334,14 +345,22 @@
           body: JSON.stringify({
             fileName: file.name,
             mimeType: file.type || 'application/octet-stream',
-            base64
+            base64Data
           })
         });
 
         const text = await res.text();
-        setOut(text);
-        await pollRepo(lastSignature);
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch (_) {}
+
+        if (!res.ok || (parsed && parsed.ok === false)) {
+          throw new Error(parsed?.error || text || `HTTP ${res.status}`);
+        }
+
+        setOut(parsed?.fileName ? `Drive'a yüklendi: ${parsed.fileName}` : text);
+        await pollRepo(prevSig);
       } catch (err) {
+        console.error('UPLOAD_ERR:', err);
         setOut('Hata: ' + err.message);
       } finally {
         fileInput.value = '';
@@ -352,7 +371,7 @@
       try {
         setOut('Repo JSON çekiliyor...');
         const { text, data } = await fetchRepoJson();
-        lastSignature = `${text.length}:${text.slice(0, 80)}:${text.slice(-80)}`;
+        lastSignature = makeSignature(text);
         applyPlanData(data);
       } catch (err) {
         setOut('Hata: ' + err.message);
